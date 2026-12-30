@@ -213,11 +213,14 @@ def test_beam_metadata_uses_native_normalized_temperature(temperature: float) ->
     assert params.temperature == temperature
 
 
-def _make_iid_llm(*, draws: int = 2) -> Any:
+def _make_iid_llm(*, draws: int = 2, expanding: bool = False) -> Any:
     from vllm_gr.entrypoints.gr import GRLLM
 
     config = _canonical_gr_config()
     config["gr"]["beam_graph_enabled"] = False
+    if expanding:
+        config["gr"]["beam_width"] = [1, 2, 2]
+        config["gr"]["candidate_width"] = [1, 2, 2]
     config["gr"]["constraint_table"]["format"] = "constraint_table_v2"
     engine = _make_engine(additional_config={"vllm_gr": config})
     engine.vllm_config.device_config = SimpleNamespace(device_type="cuda")
@@ -257,7 +260,7 @@ def _make_iid_llm(*, draws: int = 2) -> Any:
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("batched", [False, True])  # type: ignore[misc]
 def test_public_iid_options_survive_native_processing_and_session_codec(batched: bool) -> None:
-    llm = _make_iid_llm()
+    llm = _make_iid_llm(expanding=batched)
     prompts = [[1, 2], [3, 4]] if batched else [[1, 2]]
     options = {"temperature": 0.001, "top_k": 1, "top_p": 0.7, "seed": 11}
     if batched:
@@ -274,6 +277,8 @@ def test_public_iid_options_survive_native_processing_and_session_codec(batched:
     # Native Beam normalizes tiny temperatures. The worker must see the exact IID policy.
     for batch in (request, decoded):
         assert batch_iid_options(batch, 2) == (2, 0.001, 1, 0.7, 11)
+        if batched:
+            assert batch.beam_params.dynamic_beam_widths == (1, 2, 2)
         assert [item.trie_id for item in batch.items] == ([1, 0] if batched else [1])
         for item, prompt in zip(batch.items, prompts, strict=True):
             assert list(item.request.prompt_token_ids) == prompt + [8 if batched else 7]
@@ -292,6 +297,14 @@ def test_public_iid_rejects_invalid_input_and_incomplete_draws() -> None:
         llm.sample_sids([1, 2], 2, begin_token="")
     with pytest.raises(ValueError, match="num_samples"):
         llm.sample_sids_batch([[1, 2]], 3)
+    with pytest.raises(ValueError, match="temperature"):
+        llm.sample_sids([1, 2], 2, temperature=True)
+    with pytest.raises(ValueError, match="top_p"):
+        llm.sample_sids([1, 2], 2, top_p=True)
+    llm.llm_engine.vllm_config.model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="enforce_eager"):
+        llm.sample_sids([1, 2], 2)
+    llm.llm_engine.vllm_config.model_config.enforce_eager = True
     llm.llm_engine.submit_gr_session.assert_not_called()
     with pytest.raises(RuntimeError, match="incomplete IID sampling result"):
         llm.sample_sids([1, 2], 2)

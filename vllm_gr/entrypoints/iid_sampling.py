@@ -71,10 +71,13 @@ def run_iid_sampling(
         raise ValueError("begin_token must be a nonempty string")
     if seed is None:
         seed = secrets.randbits(63)
-    options = IIDSamplingOptions.parse((num_samples, temperature, top_k, top_p, seed), capacity)
+    # Keep the engine's admitted width schedule on the wire. The worker
+    # substitutes actual prefix counts only for its local execution views.
+    widths = gr.deployment.beam_width
+    result_limit = widths[-1] if widths else capacity
+    options = IIDSamplingOptions.parse((num_samples, temperature, top_k, top_p, seed), result_limit)
     params = BeamSearchParams(
         beam_width=capacity,
-        dynamic_beam_widths=[capacity] * 3,
         result_width=num_samples,
         # Native SamplingParams can clamp small temperatures. Only the IID
         # worker applies the requested temperature, carried in the options.

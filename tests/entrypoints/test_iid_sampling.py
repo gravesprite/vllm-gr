@@ -111,6 +111,7 @@ def _batch_options(*payloads: object) -> IIDSamplingOptions | None:
         (2, True, 0, 1, 7),
         (2, float("nan"), 0, 1, 7),
         (2, 0, 0, 1, 7),
+        (2, 1e-50, 0, 1, 7),
         (2, float("inf"), 0, 1, 7),
         (2, 1, False, 1, 7),
         (2, 1, -2, 1, 7),
@@ -139,3 +140,13 @@ def test_iid_worker_validates_all_members_after_serialization() -> None:
             _batch_options(other, raw)
     with pytest.raises(ValueError, match="top_p"):
         _batch_options(raw, (2, 0.001, -1, True, 7))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_small_temperature_keeps_finite_probabilities() -> None:
+    _, tokens, counts, logprobs = draw(
+        [[1.0, 256.0]], [[3, 4]], [8], temperature=torch.finfo(torch.float32).tiny
+    )
+    assert tokens.tolist() == [4] and counts.tolist() == [8]
+    assert logprobs.tolist() == [0.0]

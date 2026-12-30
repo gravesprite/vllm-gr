@@ -262,6 +262,7 @@ class GRLLM(LLM):
         Prompts exclude the next SID begin marker. Each prompt receives
         num_samples draws with replacement under its own catalog trie. The
         optional seed initializes the random stream for this ordered batch.
+        The configured final beam width bounds num_samples.
         """
         from vllm_gr.entrypoints.iid_sampling import run_iid_sampling
 

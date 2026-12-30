@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
 IID_EXTRA_ARG = "gr_iid_sampling"
+# CUDA can flush subnormal FP32 divisors to zero.
+_MIN_TEMPERATURE = 2.0**-126
 
 
 class IIDSamplingOptions(NamedTuple):
@@ -27,8 +29,8 @@ class IIDSamplingOptions(NamedTuple):
         n, temperature, k, p, seed = raw
         if type(n) is not int or not 1 <= n <= capacity:
             raise ValueError(f"num_samples must be between 1 and the configured width ({capacity})")
-        if type(temperature) not in (int, float) or not 0 < temperature <= 2:
-            raise ValueError("temperature must be finite and in (0, 2]")
+        if type(temperature) not in (int, float) or not _MIN_TEMPERATURE <= temperature <= 2:
+            raise ValueError(f"temperature must be finite and in [{_MIN_TEMPERATURE}, 2]")
         if type(k) is not int or k < -1:
             raise ValueError("top_k must be an integer >= -1")
         if type(p) not in (int, float) or not 0 < p <= 1:

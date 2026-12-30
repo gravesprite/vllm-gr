@@ -25,6 +25,9 @@ def draw_children(
     generator: torch.Generator,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample each parent count independently and coalesce equal (parent, child) pairs."""
+    if temperature < 1:
+        # Scaling a large positive logit can overflow before softmax centers it.
+        scores = scores - scores.amax(dim=1, keepdim=True)
     scores = scores / temperature
     scores, order = scores.sort(dim=1, stable=True)
     ids = ids.gather(1, order)
@@ -87,12 +90,15 @@ class GPUIIDSampling(GPUDynamicBeam):
         self.widths: list[int] = []
 
     def local_metadata(self, metadata: Any) -> Any:
-        """The scheduler reserves capacity. The worker binds only the sampled prefix rows."""
+        """Only local attention uses sampled widths. Beam Top-K limits do not apply to draws."""
         widths = (*self.widths, *([metadata.beam_params.beam_width] * (3 - len(self.widths))))
         return replace(
             metadata,
             beam_params=replace_struct(
-                metadata.beam_params, dynamic_beam_widths=widths, per_parent_beam_widths=None
+                metadata.beam_params,
+                dynamic_beam_widths=widths,
+                per_parent_beam_widths=None,
+                candidate_width=None,
             ),
         )
 
