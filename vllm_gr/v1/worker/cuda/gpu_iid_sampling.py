@@ -139,9 +139,11 @@ class GPUIIDSampling(GPUDynamicBeam):
 
         sizes = torch.zeros(batch, device=parents.device, dtype=torch.long)
         sizes.scatter_add_(0, self.members, torch.ones_like(self.members))
+        last = step == 2
         if batch == 1:
             width = parents.numel()
-        elif parents.numel() == batch * self.total:
+        elif last or parents.numel() == batch * self.total:
+            # No Decode follows the last draw. Clear up to capacity without a host read.
             width = self.total
         else:
             width = int(sizes.max().item())
@@ -154,7 +156,6 @@ class GPUIIDSampling(GPUDynamicBeam):
             parent_map = torch.zeros((batch, width), dtype=torch.long, device=parents.device)
             parent_map[self.members, self.columns] = parent_columns
             reorder_stage_kv(self.state.context, previous_width, width, parent_map, step)
-        last = step == 2
         if last:
             leaves = torch.repeat_interleave(
                 torch.arange(parents.numel(), device=parents.device),

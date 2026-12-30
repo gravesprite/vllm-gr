@@ -21,17 +21,53 @@ class _StageOwner(SimpleNamespace):
     """GPUDynamicBeam holds a weak reference to its owner."""
 
 
-def test_iid_bad_rows_recover_independently_per_member() -> None:
+def _make_owner(batch: int) -> _StageOwner:
     device = torch.device("cpu")
     backend, _ = _upload_cuda_backend(make_table(), device=device, max_top_k=4, max_rows=16)
     backend.mark_ready()
-    context = BeamAttentionContext(4, 4, 1, 3, 8, 1, device, torch.float16)
+    context = BeamAttentionContext(batch, 4, 1, 3, 8, 1, device, torch.float16)
     state = BeamSearchState(context.decision, beam_width=4, max_new_tokens=3)
-    owner = _StageOwner(
+    return _StageOwner(
         backend=backend,
-        bindings=(None,) * 4,
+        bindings=(None,) * batch,
         beam=SimpleNamespace(state=state, session=SimpleNamespace(context=context)),
     )
+
+
+def test_iid_repeated_leaves_avoid_terminal_scalar_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _make_owner(2)
+    state = owner.beam.state
+    sampler = GPUIIDSampling(owner)
+    options = IIDSamplingOptions(num_samples=4, temperature=1.0, top_k=0, top_p=1.0, seed=42)
+    sampler.start(options, (0, 0))
+
+    # Each history follows a different legal path, with all four draws at one leaf.
+    paths = torch.tensor([[1, 2, 1], [3, 5, 4]])
+    logits = torch.full((3, 2, 6), -torch.inf)
+    logits.scatter_(2, paths.T.unsqueeze(-1), 0.0)
+    for step in (0, 1):
+        sampler.sample(logits[step], step, options.temperature)
+    assert sampler.widths == [1, 1]
+
+    state.input_ids[:, 1:].fill_(-1)
+    state.sequence[:, 1:].fill_(-1)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", lambda *args: pytest.fail("terminal scalar read"))
+        sampler.sample(logits[2], 2, options.temperature)
+
+    assert sampler.counts.tolist() == [4, 4]
+    assert sampler.columns.tolist() == [0, 0]
+    assert state.num_active_beams.tolist() == [1, 1]
+    assert state.input_ids.tolist() == [[1, 0, 0, 0], [4, 0, 0, 0]]
+    assert not state.sequence[:, 1:].any()
+    assert sampler.state.sequence is not None and sampler.state.scores is not None
+    assert sampler.state.sequence.tolist() == paths[:, None, :].expand(-1, 4, -1).tolist()
+    assert sampler.state.scores.tolist() == [[0.0] * 4] * 2
+
+
+def test_iid_bad_rows_recover_independently_per_member() -> None:
+    owner = _make_owner(4)
+    state = owner.beam.state
     sampler = GPUIIDSampling(owner)
     options = IIDSamplingOptions(num_samples=4, temperature=1.0, top_k=0, top_p=1.0, seed=42)
     sampler.start(options, (0,) * 4)
