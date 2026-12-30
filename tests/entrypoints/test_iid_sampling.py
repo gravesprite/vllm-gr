@@ -65,6 +65,29 @@ def test_parent_multiplicities_generate_independent_conditional_draws() -> None:
 
 @pytest.mark.cpu_test
 @pytest.mark.l1
+@pytest.mark.parametrize(
+    "default_dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_iid_draws_use_fp32_uniforms(default_dtype: torch.dtype) -> None:
+    # For equal probabilities over a power of two, the FP32 quantiles are exact.
+    ids = torch.arange(4096).reshape(1, -1)
+    scores = torch.zeros(ids.shape, dtype=torch.float32)
+    uniforms = torch.rand(1000, generator=torch.Generator().manual_seed(123), dtype=torch.float32)
+    expected, multiplicities = (uniforms * 4096).long().unique(return_counts=True)
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(default_dtype)
+        _, tokens, counts, _ = draw_children(
+            ids, scores, torch.tensor([1000]), 1000, 1.0, 0, 1.0, torch.Generator().manual_seed(123)
+        )
+    finally:
+        torch.set_default_dtype(previous)
+    assert torch.equal(tokens, expected)
+    assert torch.equal(counts, multiplicities)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
 def test_top_k_then_nucleus_renormalizes_and_keeps_boundary_ties() -> None:
     _, tokens, counts, _ = draw(
         [[1.0, 2.0, 2.0, 5.0, 0.0]], [[0, 1, 2, 3, 9]], [20000], top_k=2, top_p=1.0

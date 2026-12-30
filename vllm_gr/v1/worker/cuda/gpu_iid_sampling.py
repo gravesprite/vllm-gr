@@ -43,7 +43,8 @@ def draw_children(
     parents = torch.repeat_interleave(
         torch.arange(len(counts), device=ids.device), counts, output_size=total
     )
-    uniforms = torch.rand(total, generator=generator, device=ids.device)
+    # A low-precision process default would make some FP32 CDF intervals unreachable.
+    uniforms = torch.rand(total, generator=generator, device=ids.device, dtype=torch.float32)
     # Each draw searches its parent's CDF. Construct and normalize each distribution once.
     if cdf.is_cuda:
         from vllm_gr.ops.cuda.iid_sampling import search_parent_cdfs
@@ -86,7 +87,8 @@ class GPUIIDSampling(GPUDynamicBeam):
         self.counts = torch.full((self.batch_size,), self.total, device=device)
         self.sequence = torch.zeros((self.batch_size, 3), device=device, dtype=torch.int32)
         self.lineage = torch.zeros_like(self.sequence)
-        self.scores = torch.zeros(self.batch_size, device=device)
+        # pack_final stores each FP32 score in one int32 slot.
+        self.scores = torch.zeros(self.batch_size, device=device, dtype=torch.float32)
         self.widths: list[int] = []
 
     def local_metadata(self, metadata: Any) -> Any:

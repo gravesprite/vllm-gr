@@ -252,7 +252,16 @@ def test_tiny_model_iid_sampling(tmp_path):
                 state.sequence[mask].tolist(), state.scores[mask].tolist(), strict=True
             ):
                 assert score == pytest.approx(expected[tuple(sid)], abs=0.005)
-        assert bags == llm.sample_sids_batch(prompts, capacity, seed=41)
+        # The in-process worker shares the caller's default dtype. Exercise all
+        # three draws and the packed FP32 score payload under each default.
+        previous = torch.get_default_dtype()
+        try:
+            for dtype in (torch.float32, torch.float16, torch.bfloat16, torch.float64):
+                torch.set_default_dtype(dtype)
+                assert bags == llm.sample_sids_batch(prompts, capacity, seed=41)
+                assert runner._gr_gpu_stage_runner.iid.state.scores.dtype == torch.float32
+        finally:
+            torch.set_default_dtype(previous)
         # Switching between search policies must retire and replace their state.
         params = BeamSearchParams(
             beam_width=capacity, result_width=1, max_tokens=3, ignore_eos=True

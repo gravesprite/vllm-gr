@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,7 +11,9 @@ from tests.constraints.test_table import make_table
 from vllm_gr.constraints.loader import _upload_cuda_backend
 from vllm_gr.ops.cuda.beam_state import ERROR_INVALID_CANDIDATE
 from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
 from vllm_gr.v1.beam.iid_options import IIDSamplingOptions
+from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
 from vllm_gr.v1.worker.cuda.gpu_iid_sampling import GPUIIDSampling
 
@@ -63,6 +66,38 @@ def test_iid_repeated_leaves_avoid_terminal_scalar_read(monkeypatch: pytest.Monk
     assert sampler.state.sequence is not None and sampler.state.scores is not None
     assert sampler.state.sequence.tolist() == paths[:, None, :].expand(-1, 4, -1).tolist()
     assert sampler.state.scores.tolist() == [[0.0] * 4] * 2
+
+
+@pytest.mark.parametrize(("batch", "expected_index"), [(1, 0), (2, None)])  # type: ignore[misc]
+def test_iid_device_error_reports_only_known_index(batch: int, expected_index: int | None) -> None:
+    owner = _make_owner(batch)
+    state = owner.beam.state
+    sampler = GPUIIDSampling(owner)
+    sampler.start(IIDSamplingOptions(4, 1.0, 0, 1.0, 43), (0,) * batch)
+    logits = torch.zeros(batch, 6)
+    logits[-1].fill_(-torch.inf)
+    sampler.sample(logits, 0, 1.0)
+    assert state.error_code.tolist() == [0] * (batch - 1) + [ERROR_INVALID_CANDIDATE]
+
+    # The entire batch shares one control row and the first request's binding.
+    control = [
+        int(state.num_generated_tokens.amax()),
+        int(stages._batch_finished(state.is_finished, state.error_code)),
+        int(state.error_code.amax()),
+    ]
+    bindings = tuple(
+        stages.BeamRequestBinding("session", i, f"req-{i}", i, i, i) for i in range(batch)
+    )
+    transport = Mock(bindings=bindings)
+    transport.final_output.failure.side_effect = lambda _, result: result
+    metadata = Mock(session_id="session", dispatch_id=0, stage_index=0, owner_generation=0)
+    entry = stages.BeamDispatchEntry(bindings[0], metadata, 0, batch)
+    execution = stages.BeamDispatchExecution((entry,), batch)
+    receipt = stages.AsyncGPUBeamOutput(transport, execution, slot=0, terminal_payload=False)
+    output = receipt._convert([control], final_ready=False)
+    failure = getattr(output, GR_WORKER_RESULT_ATTR)["session"].terminal_result.failure
+    assert failure.code == "beam_device_error"
+    assert failure.item_index == expected_index
 
 
 def test_iid_bad_rows_recover_independently_per_member() -> None:

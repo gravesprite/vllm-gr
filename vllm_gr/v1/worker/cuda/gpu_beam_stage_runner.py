@@ -233,6 +233,8 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             terminal = None
             final_output = self.owner.final_output
             if error:
+                # The control snapshot only carries the maximum error code across the batch.
+                item_index = entry.binding.item_index if len(self.owner.bindings) == 1 else None
                 failure = BeamBatchResult(
                     protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
                     batch_id=m.session_id,
@@ -240,7 +242,7 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                     failure=BeamBatchFailure(
                         "beam_device_error",
                         f"Beam device error {error}",
-                        entry.binding.item_index,
+                        item_index,
                     ),
                 )
                 terminal = final_output.failure(self.owner, failure)
