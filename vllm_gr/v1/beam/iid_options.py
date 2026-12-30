@@ -21,23 +21,33 @@ class IIDSamplingOptions(NamedTuple):
     top_p: float
     seed: int
 
+    def to_wire(self) -> tuple[int, float, int, float, int]:
+        """Keep the extra_args layout independent of Python field order."""
+        return self.num_samples, self.temperature, self.top_k, self.top_p, self.seed
+
     @classmethod
     def parse(cls, raw: object, capacity: int) -> IIDSamplingOptions:
         # Untyped msgpack arrays arrive as lists in a separate worker process.
         if not isinstance(raw, (tuple, list)) or len(raw) != 5:
             raise ValueError("gr_iid_sampling requires five sampling options")
         n, temperature, k, p, seed = raw
-        if type(n) is not int or not 1 <= n <= capacity:
+        return cls(num_samples=n, temperature=temperature, top_k=k, top_p=p, seed=seed).validated(
+            capacity
+        )
+
+    def validated(self, capacity: int) -> IIDSamplingOptions:
+        if type(self.num_samples) is not int or not 1 <= self.num_samples <= capacity:
             raise ValueError(f"num_samples must be between 1 and the configured width ({capacity})")
+        temperature = self.temperature
         if type(temperature) not in (int, float) or not _MIN_TEMPERATURE <= temperature <= 2:
             raise ValueError(f"temperature must be finite and in [{_MIN_TEMPERATURE}, 2]")
-        if type(k) is not int or k < -1:
+        if type(self.top_k) is not int or self.top_k < -1:
             raise ValueError("top_k must be an integer >= -1")
-        if type(p) not in (int, float) or not 0 < p <= 1:
+        if type(self.top_p) not in (int, float) or not 0 < self.top_p <= 1:
             raise ValueError("top_p must be finite and in (0, 1]")
-        if type(seed) is not int or not 0 <= seed < 2**63:
+        if type(self.seed) is not int or not 0 <= self.seed < 2**63:
             raise ValueError("seed must be an integer in [0, 2**63)")
-        return cls(n, float(temperature), k, float(p), seed)
+        return self._replace(temperature=float(temperature), top_p=float(self.top_p))
 
 
 def batch_iid_options(

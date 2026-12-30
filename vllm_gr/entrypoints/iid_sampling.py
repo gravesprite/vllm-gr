@@ -75,7 +75,9 @@ def run_iid_sampling(
     # substitutes actual prefix counts only for its local execution views.
     widths = gr.deployment.beam_width
     result_limit = widths[-1] if widths else capacity
-    options = IIDSamplingOptions.parse((num_samples, temperature, top_k, top_p, seed), result_limit)
+    options = IIDSamplingOptions(
+        num_samples=num_samples, temperature=temperature, top_k=top_k, top_p=top_p, seed=seed
+    ).validated(result_limit)
     params = BeamSearchParams(
         beam_width=capacity,
         result_width=num_samples,

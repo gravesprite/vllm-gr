@@ -133,7 +133,6 @@ class GPUDynamicBeam:
         assert state.scores is not None and state.sequence is not None
         assert state.parent_history is not None
         width = output.options.num_return_sequences
-        steps = output.layout.steps
         # Prefill-only sessions have no final select: filter/rank the complete
         # candidate set before truncating, just as the merged NPU terminal path.
         order = state.scores.argsort(dim=1, descending=True, stable=True)
@@ -142,18 +141,42 @@ class GPUDynamicBeam:
         final_sequence = state.sequence.gather(1, history_order)
         final_parents = state.parent_history.gather(1, history_order)
         for i in range(state.batch_size):
-            start = 3 + i * output.layout.member_stride
-            rows = output.device[start + 1 : start + output.layout.member_stride].view(
-                output.layout.width, output.layout.row_stride
-            )
             scores = final_scores[i, :width]
-            output.device[start].copy_(torch.isfinite(scores).sum())
-            rows[:width, :steps].copy_(final_sequence[i, :width, :steps])
-            rows[:width, steps : 2 * steps].copy_(final_parents[i, :width, :steps])
-            rows[:width, 2 * steps].copy_(scores.contiguous().view(torch.int32))
-            rows[:width, 2 * steps + 1].fill_(steps)
-            rows[:width, 2 * steps + 2].fill_(2)  # FINISH_LENGTH: fixed horizon
-            rows[:width, 2 * steps + 3].fill_(-1)
+            _write_final_rows(
+                output,
+                i,
+                torch.isfinite(scores).sum(),
+                scores,
+                final_sequence[i, :width],
+                final_parents[i, :width],
+            )
+
+
+def _write_final_rows(
+    output: Any,
+    member: int,
+    count: int | torch.Tensor,
+    scores: torch.Tensor,
+    sequence: torch.Tensor,
+    parents: torch.Tensor,
+) -> None:
+    """Write one member's selected rows in policy order to the async payload."""
+    layout = output.layout
+    start = 3 + member * layout.member_stride
+    steps = layout.steps
+    rows = output.device[start + 1 : start + layout.member_stride].view(
+        layout.width, layout.row_stride
+    )[: scores.numel()]
+    if isinstance(count, int):
+        output.device[start].fill_(count)
+    else:
+        output.device[start].copy_(count)
+    rows[:, :steps].copy_(sequence[:, :steps])
+    rows[:, steps : 2 * steps].copy_(parents[:, :steps])
+    rows[:, 2 * steps].copy_(scores.contiguous().view(torch.int32))
+    rows[:, 2 * steps + 1].fill_(steps)
+    rows[:, 2 * steps + 2].fill_(2)  # FINISH_LENGTH: fixed horizon
+    rows[:, 2 * steps + 3].fill_(-1)
 
 
 def discard_dynamic_graphs(worker: Any, context: Any) -> None:

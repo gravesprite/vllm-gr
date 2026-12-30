@@ -276,7 +276,9 @@ def test_public_iid_options_survive_native_processing_and_session_codec(batched:
     decoded = build_engine_core_decoders(None).submit_gr_session.decode(frames)
     # Native Beam normalizes tiny temperatures. The worker must see the exact IID policy.
     for batch in (request, decoded):
-        assert batch_iid_options(batch, 2) == (2, 0.001, 1, 0.7, 11)
+        parsed = batch_iid_options(batch, 2)
+        assert parsed is not None
+        assert parsed.to_wire() == (2, 0.001, 1, 0.7, 11)
         if batched:
             assert batch.beam_params.dynamic_beam_widths == (1, 2, 2)
         assert [item.trie_id for item in batch.items] == ([1, 0] if batched else [1])

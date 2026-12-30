@@ -152,10 +152,12 @@ def test_iid_worker_rejects_malformed_options(bad: object) -> None:
 @pytest.mark.cpu_test
 @pytest.mark.l1
 def test_iid_worker_validates_all_members_after_serialization() -> None:
-    raw = (2, 0.001, -1, 1.0, 7)
+    options = IIDSamplingOptions(num_samples=2, temperature=0.001, top_k=-1, top_p=1.0, seed=7)
+    raw = options.to_wire()
+    assert raw == (2, 0.001, -1, 1.0, 7)
     decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(raw))
     assert _batch_options("beam", "beam") is None
-    assert _batch_options(raw, decoded) == IIDSamplingOptions(*raw)
+    assert _batch_options(raw, decoded) == options
     for other in ("beam", (2, 0.001, -1, 1.0, 8)):
         with pytest.raises(ValueError, match="identical"):
             _batch_options(raw, other)

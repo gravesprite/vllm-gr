@@ -348,7 +348,7 @@ class BeamSearchInputProcessor:
         if call.iid_sampling is not None:
             sampling_params.extra_args = {
                 **(sampling_params.extra_args or {}),
-                IID_EXTRA_ARG: tuple(call.iid_sampling),
+                IID_EXTRA_ARG: call.iid_sampling.to_wire(),
             }
         extra_args = sampling_params.extra_args
         if (

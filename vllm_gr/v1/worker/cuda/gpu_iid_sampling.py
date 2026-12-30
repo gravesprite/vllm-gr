@@ -11,7 +11,7 @@ from msgspec.structs import replace as replace_struct
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.dynamic_width import prune_stage_pools, reorder_stage_kv
 from vllm_gr.v1.beam.iid_options import IIDSamplingOptions
-from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import GPUDynamicBeam
+from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import GPUDynamicBeam, _write_final_rows
 
 
 def draw_children(
@@ -77,9 +77,12 @@ class GPUIIDSampling(GPUDynamicBeam):
         self.buffers = {width: value for width, value in self.buffers.items() if width in keep}
 
     def start(self, options: IIDSamplingOptions, trie_ids: tuple[int, ...]) -> None:
-        self.total, self.temperature, self.top_k, self.top_p, seed = options
+        self.total = options.num_samples
+        self.temperature = options.temperature
+        self.top_k = options.top_k
+        self.top_p = options.top_p
         device = self.owner.beam.state.device
-        self.generator = torch.Generator(device=device).manual_seed(seed)
+        self.generator = torch.Generator(device=device).manual_seed(options.seed)
         self.batch_size = len(trie_ids)
         self.trie_ids = torch.tensor(trie_ids, device=device, dtype=torch.long)
         self.members = torch.arange(self.batch_size, device=device)
@@ -158,16 +161,6 @@ class GPUIIDSampling(GPUDynamicBeam):
             parent_map = torch.zeros((batch, width), dtype=torch.long, device=parents.device)
             parent_map[self.members, self.columns] = parent_columns
             reorder_stage_kv(self.state.context, previous_width, width, parent_map, step)
-        if last:
-            leaves = torch.repeat_interleave(
-                torch.arange(parents.numel(), device=parents.device),
-                self.counts,
-                output_size=batch * self.total,
-            )
-            # Expand only the terminal payload to use the existing result transport.
-            self.state.scores = self.scores[leaves].view(batch, self.total)
-            self.state.sequence = self.sequence[leaves].view(batch, self.total, 3)
-            self.state.parent_history = self.lineage[leaves].view(batch, self.total, 3)
         target.active_mask[:batch].zero_()
         target.active_mask[self.members, self.columns] = True
         target.input_ids[:batch, :width].zero_()
@@ -179,3 +172,27 @@ class GPUIIDSampling(GPUDynamicBeam):
         target.num_generated_tokens[:batch].fill_(step + 1)
         target.num_decode_steps[:batch].fill_(step)
         target.is_finished[:batch].fill_(last)
+
+    def pack_final(self, output: Any) -> None:
+        """Expand every draw for the existing transport without ranking or truncation."""
+        if output.options.num_return_sequences != self.total:
+            raise RuntimeError("IID result width must match the requested draw count")
+        batch = self.batch_size
+        leaves = torch.repeat_interleave(
+            torch.arange(self.counts.numel(), device=self.counts.device),
+            self.counts,
+            output_size=batch * self.total,
+        )
+        state = self.state
+        state.scores = self.scores[leaves].view(batch, self.total)
+        state.sequence = self.sequence[leaves].view(batch, self.total, 3)
+        state.parent_history = self.lineage[leaves].view(batch, self.total, 3)
+        for i in range(batch):
+            _write_final_rows(
+                output,
+                i,
+                self.total,
+                state.scores[i],
+                state.sequence[i],
+                state.parent_history[i],
+            )

@@ -14,7 +14,9 @@ from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
 from vllm_gr.v1.beam.iid_options import IIDSamplingOptions
 from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
+from vllm_gr.v1.worker.cuda.beam_final_output import _PayloadLayout
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import GPUDynamicBeam
 from vllm_gr.v1.worker.cuda.gpu_iid_sampling import GPUIIDSampling
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -54,9 +56,17 @@ def test_iid_repeated_leaves_avoid_terminal_scalar_read(monkeypatch: pytest.Monk
 
     state.input_ids[:, 1:].fill_(-1)
     state.sequence[:, 1:].fill_(-1)
+    layout = _PayloadLayout.create(width=4, steps=3, batch_size=2)
+    output = SimpleNamespace(
+        options=SimpleNamespace(num_return_sequences=4),
+        layout=layout,
+        device=torch.full((layout.size,), -1, dtype=torch.int32),
+    )
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, "item", lambda *args: pytest.fail("terminal scalar read"))
+        patch.setattr(GPUDynamicBeam, "pack_final", lambda *args: pytest.fail("Beam ranking"))
         sampler.sample(logits[2], 2, options.temperature)
+        sampler.pack_final(output)
 
     assert sampler.counts.tolist() == [4, 4]
     assert sampler.columns.tolist() == [0, 0]
@@ -66,6 +76,15 @@ def test_iid_repeated_leaves_avoid_terminal_scalar_read(monkeypatch: pytest.Monk
     assert sampler.state.sequence is not None and sampler.state.scores is not None
     assert sampler.state.sequence.tolist() == paths[:, None, :].expand(-1, 4, -1).tolist()
     assert sampler.state.scores.tolist() == [[0.0] * 4] * 2
+    members = output.device[3:].view(2, layout.member_stride)
+    assert members[:, 0].tolist() == [4, 4]
+    rows = members[:, 1:].view(2, 4, layout.row_stride)
+    assert rows[:, :, :3].tolist() == paths[:, None, :].expand(-1, 4, -1).tolist()
+    assert rows[:, :, 3:].tolist() == [[[0, 0, 0, 0, 3, 2, -1]] * 4] * 2
+
+    output.options.num_return_sequences = 3
+    with pytest.raises(RuntimeError, match="IID result width"):
+        sampler.pack_final(output)
 
 
 @pytest.mark.parametrize(("batch", "expected_index"), [(1, 0), (2, None)])  # type: ignore[misc]

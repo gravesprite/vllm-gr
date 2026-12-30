@@ -77,6 +77,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.worker.cuda import gpu_dynamic_beam
 from vllm_gr.v1.worker.cuda.beam_final_output import GPUBeamFinalOutput
 from vllm_gr.v1.worker.cuda.beam_search_runner import (
     BeamBatchSearchRunner,
@@ -84,6 +85,7 @@ from vllm_gr.v1.worker.cuda.beam_search_runner import (
     BeamSearchRunner,
 )
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+from vllm_gr.v1.worker.cuda.gpu_iid_sampling import GPUIIDSampling
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspaceKey
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import (
     CudaStageHooks,
@@ -566,8 +568,7 @@ class GPUBeamStageRunner:
         self.terminal_release_requested = False
         self.terminal_cleanup_pending = False
         self.execution_error: Exception | None = None
-        self.dynamic: Any = None
-        self.iid: Any = None
+        self.dynamic: gpu_dynamic_beam.GPUDynamicBeam | None = None
         self.unconstrained_topk_scratch: UnconstrainedTopKScratch | None = None
         self.inputs: GRInputBuffers | None = None
         self.prepared: PreparedGRInputs | None = None
@@ -632,6 +633,10 @@ class GPUBeamStageRunner:
         self.configure_trie_ids(trie_ids)
         context._gr_execution_owner = self
         beam.workspace.execution_owner = self
+
+    @property
+    def iid(self) -> GPUIIDSampling | None:
+        return self.dynamic if isinstance(self.dynamic, GPUIIDSampling) else None
 
     def _streaming_head_for(self, hidden: torch.Tensor) -> StreamingConstrainedHead | None:
         if (
@@ -723,9 +728,10 @@ class GPUBeamStageRunner:
                     self, self.bindings, first.beam_params, first.output_options
                 )
         entries, offset = [], 0
+        iid = self.iid
         for m in stages:
-            if self.iid is not None:
-                m = self.iid.local_metadata(m)
+            if iid is not None:
+                m = iid.local_metadata(m)
             view = BeamBatchExecutionView.from_stage_metadata(m)
             count = view.num_execution_rows if m.kind is GRStageKind.DECODE else view.batch_size
             entries.append(BeamDispatchEntry(self.binding, m, offset, count))
@@ -1034,11 +1040,12 @@ class GPUBeamStageRunner:
             raise RuntimeError("GR sample requires a pending dispatch and no grammar output")
         execution, slot = self.pending
         terminal_payload = False
+        iid = self.iid
         for entry in execution.entries:
             m = entry.metadata
-            if m.produces_output and not self.cancelled and self.iid is not None:
+            if m.produces_output and not self.cancelled and iid is not None:
                 assert self.logits is not None
-                self.iid.sample(self.logits, m.stage_index, self.iid.temperature)
+                iid.sample(self.logits, m.stage_index, iid.temperature)
             elif m.produces_output and not self.cancelled:
                 model_output = self.hidden if self.hidden is not None else self.logits
                 if model_output is None:
@@ -1563,14 +1570,7 @@ def get_stage_runner(
         raise ValueError("captured Beam resource addresses or layouts changed")
     # The graph captures the adapter's fixed Forward and attention buffers,
     # not the request-local Beam state or its effective token budget.
-    from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import (
-        GPUDynamicBeam,
-        discard_dynamic_graphs,
-        uses_dynamic_beam,
-    )
-    from vllm_gr.v1.worker.cuda.gpu_iid_sampling import GPUIIDSampling
-
-    dynamic_requested = iid_options is not None or uses_dynamic_beam(m.beam_params)
+    dynamic_requested = iid_options is not None or gpu_dynamic_beam.uses_dynamic_beam(m.beam_params)
     # Captures refer to an adapter's input/attention buffers. Keep one drained
     # adapter per B instead of replacing those addresses on every B transition.
     # A new schedule or resource binding invalidates the whole bounded cache.
@@ -1633,7 +1633,7 @@ def get_stage_runner(
         # V2 shares worker-owned fixed inputs across all (B, W) shapes, so
         # replacing the adapter cache does not invalidate captured graphs.
         if not hooks_type.uses_shared_worker_inputs:
-            discard_dynamic_graphs(worker, context)
+            gpu_dynamic_beam.discard_dynamic_graphs(worker, context)
         cache.clear()
         cache_cleared = True
     reuse_beam = (
@@ -1672,7 +1672,7 @@ def get_stage_runner(
         and not cache_cleared
         and (existing_dynamic is not None or dynamic_requested)
     ):
-        discard_dynamic_graphs(worker, context)
+        gpu_dynamic_beam.discard_dynamic_graphs(worker, context)
     sessions = []
     bindings = []
     for item_index, (request_id, prompt_tokens) in enumerate(
@@ -1736,15 +1736,16 @@ def get_stage_runner(
         )
     if iid_options is not None:
         assert trie_ids is not None
-        if not isinstance(adapter.dynamic, GPUIIDSampling):
-            adapter.dynamic = GPUIIDSampling(adapter)
+        iid = adapter.iid
+        if iid is None:
+            iid = GPUIIDSampling(adapter)
+            adapter.dynamic = iid
         else:
-            adapter.dynamic.reset()
-        adapter.iid = adapter.dynamic
-        adapter.iid.start(iid_options, trie_ids)
+            iid.reset()
+        iid.start(iid_options, trie_ids)
     elif dynamic_requested:
         if adapter.dynamic is None:
-            adapter.dynamic = GPUDynamicBeam(adapter)
+            adapter.dynamic = gpu_dynamic_beam.GPUDynamicBeam(adapter)
         else:
             adapter.dynamic.reset()
     if dynamic_requested:

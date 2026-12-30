@@ -138,3 +138,33 @@ prompts. `--cache cold` disables prefix caching. `post_prefill_ms` measures
 from synchronized Prefill completion through sampling, both Decode forwards
 and delivery of the SID counts. `request_ms` includes the diagnostic
 synchronization.
+
+For end-to-end offline throughput, run the same command with a fresh stream
+of paired seeds. Use a fresh Triton cache directory for each run to include
+first encounters with new widths. This mode leaves the stage runner untouched.
+
+```bash
+VLLM_ENABLE_V1_MULTIPROCESSING=1 TRITON_CACHE_DIR="$(mktemp -d)" \
+python -m benchmarks.open_one_rec.profile_iid_sampling \
+  --model "$ONEREC_MODEL" --dataset-path "$ONEREC_DATA/benchmark_data" \
+  --table "$ONEREC_WORKDIR/constraint_table.safetensors" \
+  --batch-size 8 --cache hot --kv-gib 8 --mode throughput --num-seeds 240 \
+  --output iid-throughput.json
+```
+
+Both modes use 128 draws per history and the checkpoint's temperature,
+top-k and top-p. Only the unmerged control bypasses grouping before each
+Decode forward. The terminal step and result transport are identical.
+
+Throughput mode warms both arms on the same 24 histories, then pairs the
+same batches and seeds (10000 through 10239 by default) across arms.
+Each block runs four windows of 12 back-to-back calls in unmerged, shared,
+shared, unmerged order. Set `--num-seeds` to a positive multiple of 24.
+Histories per second divides the total histories by the total window time
+for each arm. This includes Prefill, newly encountered widths and delivery
+of SID counts. Arm switches, cache counter reads and catalog checks run
+outside the timed windows. The JSON records each window's inputs, timings
+and count digest. `widths_from_bags` estimates the two Decode widths from
+the largest distinct prefix count in each batch for shared IID and the
+draw count for the control. A null `verified_cache_hits` means the counters could
+not be matched to the window's input tokens.

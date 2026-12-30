@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def build_tiny_engine(tmp_path, *, capacity=4, dense_catalog=False, graph=True):
+def build_tiny_engine(tmp_path, *, capacity=4, dense_catalog=False, graph=True, widths=None):
     """Build a random tiny Llama and a matching CUDA Constraint Table engine."""
     from dataclasses import replace
 
@@ -88,10 +88,14 @@ def build_tiny_engine(tmp_path, *, capacity=4, dense_catalog=False, graph=True):
         )
     artifact = tmp_path / "table.safetensors"
     digest = save_constraint_table_artifact(table, artifact)
+    if widths is None:
+        widths = (capacity,) * 3
+    else:
+        capacity = max(widths)
     config = {
         "beam_graph_enabled": graph,
         "worker_decision": True,
-        "beam_width": [capacity] * 3,
+        "beam_width": list(widths),
         "max_decode_steps": 3,
         "constraint_table": {
             "backend": "cuda",
@@ -100,7 +104,7 @@ def build_tiny_engine(tmp_path, *, capacity=4, dense_catalog=False, graph=True):
             "format": "constraint_table_v1",
             "digests": {"artifact": digest, "tokenizer": table.metadata.tokenizer_digest},
         },
-        "candidate_width": [capacity] * 3,
+        "candidate_width": list(widths),
     }
     llm = GRLLM(
         model=str(model_path),
@@ -269,3 +273,56 @@ def test_tiny_model_iid_sampling(tmp_path):
         output = llm.beam_search([tokens_input(prompt + [127])], params, output_mode="compact")
         assert output[0].sequences[0].token_ids in legal
         assert llm.sample_sids(prompt, capacity, seed=41) == result
+
+
+@pytest.mark.l4
+@pytest.mark.gpu_test
+def test_tiny_model_iid_dynamic_beam_switch(tmp_path):
+    from vllm.inputs import tokens_input
+
+    from vllm_gr.sampling_params import BeamSearchParams
+
+    # Both policies inherit the same admitted schedule. Only IID's live rows vary.
+    widths = (2, 3, 4)
+    prompts = [[1, 4, 2], [1, 3, 5]]
+    llm, _ = build_tiny_engine(tmp_path, graph=False, widths=widths)
+    with llm:
+        runner = (
+            llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+        )
+
+        def ranked():
+            params = BeamSearchParams(
+                beam_width=max(widths), result_width=widths[-1], max_tokens=3, ignore_eos=True
+            )
+            outputs = llm.beam_search(
+                [tokens_input(prompt + [127]) for prompt in prompts], params, output_mode="compact"
+            )
+            assert len(outputs) == len(prompts)
+            assert all(len(output.sequences) == widths[-1] for output in outputs)
+            return [
+                [(seq.token_ids, seq.cumulative_logprob) for seq in output.sequences]
+                for output in outputs
+            ]
+
+        reference = ranked()
+        reference_runner = runner._gr_gpu_stage_runner
+        first = llm.sample_sids_batch(prompts, widths[-1], seed=41)
+        assert len(first) == len(prompts)
+        assert all(sum(bag.counts.values()) == widths[-1] for bag in first)
+        iid_runner = runner._gr_gpu_stage_runner
+        assert iid_runner is not reference_runner
+        assert iid_runner.beam.layout.dynamic_beam_widths == widths
+        assert iid_runner.iid is not None and iid_runner.iid is iid_runner.dynamic
+        # Same-policy requests can reuse this adapter. Switching must replace it.
+        assert llm.sample_sids_batch(prompts, widths[-1], seed=41) == first
+        assert runner._gr_gpu_stage_runner is iid_runner
+
+        assert ranked() == reference
+        beam_runner = runner._gr_gpu_stage_runner
+        assert beam_runner is not iid_runner
+        assert beam_runner.beam.layout.dynamic_beam_widths == widths
+        assert beam_runner.dynamic is not None and beam_runner.iid is None
+
+        assert llm.sample_sids_batch(prompts, widths[-1], seed=41) == first
+        assert runner._gr_gpu_stage_runner is not beam_runner
