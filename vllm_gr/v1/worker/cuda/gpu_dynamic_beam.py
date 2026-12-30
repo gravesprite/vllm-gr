@@ -13,7 +13,6 @@ import torch
 
 from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.v1.beam.dynamic_width import DynamicBeamState, prune_stage_pools
-from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
 
 def uses_dynamic_beam(params: Any) -> bool:
@@ -43,6 +42,8 @@ class GPUDynamicBeam:
         batch = len(owner.bindings)
         max_model_len = owner.worker.model_config.max_model_len
         if width not in self.buffers:
+            from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
+
             rows = batch * width
             device = owner.beam.state.device
             ids = torch.empty(rows, dtype=torch.int32, device=device)

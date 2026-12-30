@@ -47,6 +47,29 @@ Full-vocabulary search can return candidates outside your catalog.
 [Try a small catalog](offline_inference/beam_search/README.md#run-with-a-constraint-table)
 to restrict the output to known items.
 
+## Sample OneRec SIDs with replacement on CUDA
+
+Build a [single-Trie constraint table](../docs/configuration/constraint_tables.md#single-trie)
+with the model's tokenizer and set `ONEREC_TABLE` to the resulting file.
+Run the [offline example](offline_inference/iid_sampling.py) with ModelRunner V2
+in eager mode.
+
+```bash
+python examples/offline_inference/iid_sampling.py \
+  --model "$ONEREC_MODEL" --table "$ONEREC_TABLE" --num-samples 128
+```
+
+`GRLLM.sample_sids` takes a tokenized history without the next SID begin marker.
+It returns three-token SIDs with their counts and the number of distinct prefixes
+at each step. Draws that share a prefix use one model row and sample independently
+from that row. The example reads the checkpoint's sampling settings. For
+OneRec-1.7B these are temperature 0.6, top-k 20 and top-p 0.95.
+
+Use `sample_sids_batch` for a configured batch size of up to eight histories.
+Optional `trie_ids` and results follow input order. A seed applies to the whole
+batch. Histories keep separate distributions, and attention pads each stage
+to the largest number of live prefixes across histories.
+
 ## Run OneRec over HTTP
 
 Use the same local model and apply the
@@ -93,3 +116,25 @@ native GR plugin and its single-rank ModelRunner V2.
 
 - [Measure offline Beam Search latency](offline_inference/beam_search/README.md#measure-latency-without-profiling)
 - [Measure offline or online throughput](../docs/benchmarking/throughput.md)
+
+### Profile shared-prefix IID sampling
+
+Prepare the [RecIF dataset and full CUDA catalog](../docs/benchmarking/README.md#prepare-the-catalog)
+using the OneRec snapshot in the [Video baseline](../tests/baseline/beam_v1_recall.json).
+Run the [IID profiler](../benchmarks/open_one_rec/profile_iid_sampling.py) from
+the repository root.
+
+```bash
+python -m benchmarks.open_one_rec.profile_iid_sampling \
+  --model "$ONEREC_MODEL" --dataset-path "$ONEREC_DATA/benchmark_data" \
+  --table "$ONEREC_WORKDIR/constraint_table.safetensors" \
+  --batch-size 8 --cache hot --output iid-profile.json
+```
+
+The profiler verifies the Video prompts and catalog, then replays the first
+24 histories with fixed seeds. It compares shared and unmerged IID draws in
+one eager CUDA engine. `--cache hot` enables prefix caching and warms the
+prompts. `--cache cold` disables prefix caching. `post_prefill_ms` measures
+from synchronized Prefill completion through sampling, both Decode forwards
+and delivery of the SID counts. `request_ms` includes the diagnostic
+synchronization.
