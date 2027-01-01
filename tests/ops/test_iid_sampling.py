@@ -95,6 +95,45 @@ def test_parent_multiplicities_generate_independent_conditional_draws() -> None:
     assert counts.sum().item() == 100000
 
 
+def _check_filtered_distribution(device: torch.device) -> None:
+    # Both histories have the same token IDs but opposite preferences for 2 and 3.
+    # T=0.5 squares the weights. The top two carry 25/30 of the mass before
+    # top-k and 25/29 after it. Only filtering by k first clears the 0.85 cutoff.
+    weights = torch.tensor([[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 4.0, 3.0]], device=device)
+    ids = torch.arange(4, device=device).expand(2, -1)
+    sizes = (65536, 32768)
+    draws = torch.tensor(sizes, device=device)
+    parents, tokens, counts, logprobs = draw_children(
+        ids,
+        weights.log(),
+        draws,
+        total=sum(sizes),
+        temperature=0.5,
+        top_k=3,
+        top_p=0.85,
+        generator=torch.Generator(device=device).manual_seed(43),
+    )
+    expected = torch.tensor([[0, 0, 9, 16], [0, 0, 16, 9]], device=device) / 25
+    observed = torch.zeros_like(ids)
+    observed[parents, tokens] = counts
+    assert torch.equal(observed.sum(1), draws)
+    assert torch.equal(observed > 0, expected > 0)
+    torch.testing.assert_close(logprobs.exp(), expected[parents, tokens])
+    torch.testing.assert_close(observed / draws[:, None], expected, atol=0.02, rtol=0)
+
+
+@pytest.mark.l1
+def test_filtered_distribution_per_history() -> None:
+    _check_filtered_distribution(torch.device("cpu"))
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_cuda_filtered_distribution_per_history() -> None:
+    _check_filtered_distribution(torch.device("cuda"))
+
+
 _DEFAULT_DTYPES = [torch.float32, torch.float16, torch.bfloat16, torch.float64]
 
 

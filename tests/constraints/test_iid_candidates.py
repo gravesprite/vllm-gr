@@ -201,5 +201,6 @@ def test_iid_three_step_counts_and_catalogs(multi_trie: bool) -> None:
 @pytest.mark.l2
 @pytest.mark.gpu_test
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
-def test_cuda_iid_three_step_counts_and_catalogs() -> None:
-    _check_three_steps(torch.device("cuda"), True)
+@pytest.mark.parametrize("multi_trie", [False, True])
+def test_cuda_iid_three_step_counts_and_catalogs(multi_trie: bool) -> None:
+    _check_three_steps(torch.device("cuda"), multi_trie)
